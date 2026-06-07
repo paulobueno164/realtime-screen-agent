@@ -1,0 +1,237 @@
+# Configuração padrão - Pipeline Tela Tempo Real (Fase 1 refinada)
+# Ver PROPOSTA_PIPELINE_TELA_TEMPO_REAL.md
+#
+# GPU: pipeline, embedding, phase4, phase5 e phase7.vlm usam device "cuda" por padrão.
+# Para usar GPU: instale PyTorch com CUDA (ex.: pip install torch --index-url https://download.pytorch.org/whl/cu121)
+# e tenha drivers NVIDIA. Ao iniciar o agente, a linha "GPU: <nome> (CUDA)" confirma uso de GPU.
+
+# Captura: width/height null = tamanho real do monitor (recomendado); números fixos = redimensionar
+capture:
+  fps: 15
+  width: null   # null = resolução do monitor (evita erro de coordenadas)
+  height: null
+  ring_buffer_seconds: 2
+  monitor: 0    # 0 = todos os monitores; 1,2,... = monitor específico
+
+# Amostragem e detecção de mudança
+pipeline:
+  sample_fps: 4
+  embed_device: "cuda"
+
+  # Detecção de mudança (refinada: multi-escala + por região)
+  change_detection:
+    threshold: 0.999
+    use_pixel_diff: true
+    pixel_scale: 64
+    pixel_threshold: 1.5
+    pixel_scales: [32, 128]   # multi-escala: global (32) + detalhe (128)
+    region_grid: 4            # 4x4 regiões; mudança em qualquer região dispara
+
+# Modelo de embedding (Hugging Face)
+embedding:
+  model_id: "google/siglip-base-patch16-224"
+  image_size: 224
+
+# Fase 2: estado (agregação temporal + classificador) — refinado
+state:
+  aggregator:
+    window_seconds: 5.0
+    min_embeddings: 2
+    max_embeddings: null       # limite de tamanho (null = sem limite)
+    weight_by_recency: exponential  # null | linear | exponential (recente = mais peso)
+    decay_half_life_seconds: 1.0
+  classifier:
+    k: 3
+    examples_path: data/state_examples
+    dedup_min_similarity: 0.98  # não adicionar se sim >= este com mesmo estado (null = desligado)
+  state_ids: ["unknown", "desktop", "browser", "menu"]
+  unknown_threshold: 0.5
+  margin_threshold: null       # se setado, margin < este força unknown
+  classify_only_on_change: false  # true = classificar só quando Fase 1 "mudou"
+  hysteresis:
+    min_consecutive_predictions: 3   # N predições iguais antes de emitir mudança
+    min_seconds_in_state: 0.5       # ou tempo mínimo no estado
+
+# Fase 3: decisão e ações (FSM + executor)
+phase3:
+  executor:
+    dry_run: true   # true = só loga ação; false = executa pyautogui de verdade
+    type_interval: 0.02   # intervalo entre teclas em TYPE (segundos)
+    retry_count: 2        # tentativas em caso de falha
+    retry_delay_seconds: 0.1
+  # Só executar ação se confidence >= min_confidence_to_act (null = desligado)
+  min_confidence_to_act: null
+  # Só executar para estes estados (null ou [] = todos)
+  allowed_state_ids: null
+  # Cooldown em segundos após executar; ignora nova execução neste período
+  cooldown_seconds: 1.0
+  # true = ao ver primeiro state_id, dispara "enter" desse estado também
+  emit_enter_on_first_state: false
+  # Transições: state + event (enter/leave) -> action ou lista de ações
+  # Exemplo: - state: menu; event: enter; action: [{ type: WAIT, seconds: 0.2 }, { type: CLICK, x: 100, y: 200 }]
+  transitions: []
+
+# Fase 4: OCR e detecção de UI (sob demanda)
+# Enriquece contexto (state_id, ocr_text, ui_elements) para decisão/validação
+phase4:
+  enabled: false
+  device: "cuda"   # mesmo que pipeline.embed_device se omitido
+  # Só rodar enrich ao entrar no estado (true) ou a cada tick (false)
+  run_on_enter_only: true
+  # Cooldown em segundos entre enriches (evita rodar OCR/UI a cada frame)
+  cooldown_seconds: 2.0
+  # Timeout em segundos para enrich (OCR+UI); se estourar, retorna contexto vazio
+  enrich_timeout_seconds: 15.0
+  ocr:
+    enabled: false
+    model_id: "microsoft/trocr-base-printed"
+    max_size: 512
+    max_tokens: 64   # limite para model.generate (evita travamento)
+    # state_ids: null = todos; [] = nenhum; ["menu", "browser"] = só esses
+    state_ids: null
+  ui_detection:
+    enabled: false
+    model_id: "racineai/UI-DETR-1"
+    score_threshold: 0.35
+    state_ids: null
+  # Validar CLICK: só executar se (x,y) estiver dentro de algum elemento detectado (opcional)
+  validate_click_inside_ui: false
+  # Margem em pixels (espaço da captura) para considerar ponto "dentro" do bbox
+  validate_click_margin_px: 5
+  # Se true, permite CLICK quando não há ui_elements (ex.: modelo falhou); se false, bloqueia
+  allow_click_when_no_elements: true
+  # Resolução da tela para converter (x,y) da ação em coordenadas da captura (null = igual à captura)
+  screen_width: null
+  screen_height: null
+
+# Fase 5: VLM para planejamento/fallback (estado ambíguo ou precisa_planejamento)
+# Quando ativo, substitui a FSM pela resposta do VLM (imagem + contexto → ações)
+phase5:
+  enabled: false
+  device: "cuda"
+  model_id: "HuggingFaceTB/SmolVLM2-2.2B-Instruct"
+  max_new_tokens: 128
+  image_max_size: 512
+  use_flash_attention: false
+  # Chamar VLM quando confidence do classificador < confidence_threshold
+  confidence_threshold: 0.5
+  # Ou quando state_id estiver nesta lista (ex.: unknown, precisa_planejamento)
+  need_planning_states: ["unknown"]
+  # Timeout em segundos para a chamada ao VLM
+  timeout_seconds: 30.0
+  # Cooldown em segundos entre chamadas ao VLM (evita custo excessivo)
+  cooldown_seconds: 10.0
+  # true = cooldown por state_id; false = cooldown global
+  cooldown_per_state: false
+  # Carregar modelo VLM ao iniciar (evita travamento na primeira transição)
+  preload: false
+  # Validar ações retornadas pelo VLM (allowlist + limites)
+  validate_actions: true
+  # Tipos permitidos (null = todos): ["CLICK", "TYPE", "WAIT", "KEY", "HOTKEY", "NOOP"]
+  allowed_action_types: null
+  # Limites para CLICK em coordenadas de captura (null = sem limite)
+  max_click_width: null
+  max_click_height: null
+  # Comprimento máximo do texto em TYPE (null = sem limite)
+  max_type_length: 500
+  # prompt_template: opcional; use {state_id}, {confidence}, {extra} (OCR/UI resumo)
+  prompt_template: null
+
+# Fase 6: Otimização e produção (métricas, pipeline assíncrono, ONNX opcional)
+# Conforme PROPOSTA_PIPELINE_TELA_TEMPO_REAL.md sec. 11 Fase 6
+phase6:
+  # Coletar e exibir métricas (latência por estágio, taxa mudou, erros de execução)
+  metrics:
+    enabled: true
+    # Logar resumo a cada N segundos (0 = só ao encerrar)
+    summary_interval_seconds: 0
+    # Incluir p95 e max no resumo de cada estágio
+    report_percentiles: false
+  # Usar pipeline assíncrono (threads/filas entre captura, embedding, decisão, execução)
+  async_pipeline: false
+  # Tamanho máximo da fila (backpressure quando cheia)
+  queue_maxsize: 4
+  # Timeout em segundos ao colocar na fila: >0 = bloqueia (backpressure); 0 = put_nowait e descarta se cheia (log de drop)
+  queue_put_timeout_seconds: 0.5
+  # Caminho para encoder em ONNX (null = usar PyTorch). Fase 6.1
+  encoder_onnx_path: null
+  # Fase 6.2: TensorRT/INT8 (GPU NVIDIA). Quando encoder_onnx_path definido, usar TensorRT como backend
+  tensorrt:
+    use_tensorrt_ep: false   # true = ONNX Runtime com TensorRT EP (requer TensorRT instalado)
+    trt_fp16: true          # precisão FP16 (recomendado)
+    trt_int8: false         # INT8 (pode exigir calibração; ativar só se testado)
+    trt_engine_cache_path: null   # ex.: cache/trt_encoder — persiste engine entre execuções
+    trt_max_workspace_size: 2147483648   # bytes (2 GB)
+
+# Fase 6.3 + Fase 7: modo agente (objetivo único → loop observar-decidir-executar)
+# VLM do agente: carregamento quantizada/otimizada (sec. 3.5.1)
+phase7:
+  # Objetivo: definido por CLI (--goal) ou aqui (goal_from_config); CLI tem prioridade
+  goal_from_config: null    # ex.: "abrir Chrome e pesquisar clima"
+  max_steps: 200            # parada por limite de passos (evita loop infinito)
+  # Histórico no prompt (Fase 8): últimas N entradas e teto de caracteres
+  history_max_entries: 15
+  history_max_chars: 2200   # mais contexto para raciocínio e medidas de contorno
+  # Esperar N segundos após executar ações antes do próximo frame (UI atualizar)
+  post_action_delay_seconds: 0.3
+  # Resolução da tela para escalar CLICK (captura → tela). null = usar pyautogui.size()
+  screen_width: null
+  screen_height: null
+  # VLM: backend e modelo (Fase 6.3). Ver PROPOSTA sec. 3.5.2.
+  vlm:
+    backend: "transformers"  # transformers | ollama
+    # Leves: SmolVLM2-2.2B, Qwen2-VL-2B. Qwen2-VL costuma ser melhor em compreensão/localização (benchmarks).
+    # Alternativa mais leve: HuggingFaceTB/SmolVLM-500M-Instruct (mais erros de formato).
+    model_id: "Qwen/Qwen2-VL-2B-Instruct"  # antes: HuggingFaceTB/SmolVLM2-2.2B-Instruct
+    quantization: null      # "4bit" reduz VRAM e pode acelerar em GPU fraca
+    image_max_size: 1024    # mais resolução = cliques mais precisos (672→sempre fundo da tela se modelo disser y>378); RTX 3050 aguenta 1024
+    max_new_tokens: 64      # menos tokens = resposta mais rápida
+    device: "cuda"
+    preload: true           # true = carregar modelo ao iniciar (evita lentidão no 1º passo)
+    # Ollama: quando backend=ollama
+    ollama_model_name: null # ex.: "smolvlm2:latest"
+    ollama_base_url: "http://localhost:11434"
+    ollama_timeout_seconds: 120
+  # Modelo especialista para interpretar o texto da VLM → ação em JSON (reduz erros de parse)
+  interpret_response:
+    enabled: false
+    backend: "ollama"
+    # Muito leve e bom para interpretação: smollm2:360m (ou smollm2:135m). Alternativas: llama3.2:1b, phi3:mini, qwen2.5:3b
+    ollama_model_name: "smollm2:360m"
+    ollama_base_url: "http://localhost:11434"
+    timeout_seconds: 30
+  # Métricas: latência VLM e executor por passo (resumo ao encerrar)
+  metrics:
+    enabled: false
+  # Template do prompt. Placeholders: {goal}, {history}, {anti_loop_note}, {initial_state}, {last_script_output}
+  # (qualquer outro texto entre chaves é deixado literal)
+  prompt_template: null     # null = usar padrão interno
+
+# Fase 8: Histórico e contexto (resumo da tela após cada passo)
+phase8:
+  # Incluir estado da tela no prompt (Screen after + Current screen state) para raciocínio
+  use_state_in_history: true
+  # Quando true, classifica o frame e injeta estado no histórico e "Current screen state" no prompt
+
+# Fase 9: Parada e segurança (anti-loop, confirmação)
+phase9:
+  # Detectar repetição da mesma ação nas últimas N decisões; parar ou injetar aviso no prompt
+  anti_loop_enabled: false
+  anti_loop_window: 3       # quantas decisões iguais consecutivas para considerar loop
+  anti_loop_action: "inject" # inject | stop (inject = adiciona aviso no prompt; stop = encerra)
+  # CLICK: usar região (grid) em vez de pixel exato na assinatura (ex.: 50 = células 50px)
+  anti_loop_click_grid_size: null  # null = coordenada exata; 50 = mesma região 50x50 = mesma assinatura
+  # Pedir confirmação antes de executar cada passo (Execute? [y/N]); EOF = não executar
+  confirm_before_execute: false
+
+# Fase 10: Auto-construção (RUN_SCRIPT em sandbox)
+phase10:
+  enabled: false
+  timeout_seconds: 30.0
+  sandbox_dir: null
+  # allow_network: false só limpa PYTHONPATH; não isola rede (isolamento real exigiria ferramentas externas)
+  allow_network: false
+  # Limites de tamanho (null = sem limite)
+  max_code_chars: 10000
+  max_stdout_chars: 2000
+  max_stderr_chars: 1000

@@ -1,0 +1,38 @@
+# Pipeline Tela Tempo Real - dependências
+# Python 3.10+
+
+# Deep learning
+# PyTorch com CUDA (GPU): use o índice cu124 para Python 3.13 no Windows:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+# Sem GPU: pip install torch torchvision
+torch>=2.0.0
+torchvision>=0.15.0   # exigido pelo SmolVLMProcessor (transformers)
+transformers>=4.35.0
+num2words>=0.5.0      # exigido pelo SmolVLMProcessor
+accelerate>=0.24.0
+# Fase 6.3: VLM 4-bit (opcional; só se phase7.vlm.quantization=4bit)
+# bitsandbytes>=0.41.0
+
+# Captura de tela (cross-platform)
+mss>=9.0.0
+Pillow>=10.0.0
+
+# Util
+numpy>=1.24.0
+PyYAML>=6.0.0
+
+# Fase 3: execução de ações (desktop)
+pyautogui>=1.0.0
+
+# Fase 6.3/7: agente com backend Ollama (opcional; só se phase7.vlm.backend=ollama)
+requests>=2.28.0
+
+# Fase 6.1: encoder ONNX (use onnxruntime-gpu se tiver CUDA)
+onnxruntime>=1.15.0
+# Fase 6.2: TensorRT/INT8 — requer TensorRT instalado no sistema (NVIDIA) e onnxruntime-gpu com suporte a TensorRT EP
+
+# Testes (latência e estabilidade — checklist sec. 15)
+pytest>=7.0.0
+
+# Opcional: métricas/latência
+# py-spy, rich (para logs)

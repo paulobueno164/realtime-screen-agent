@@ -1,0 +1,26 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Editor / tooling
+.cursor/
+.idea/
+.vscode/
+
+# Modelos / pesos / dados
+models/
+data/
+outputs/
+*.onnx
+*.pt
+*.safetensors
+*.bin
+
+# Segredos
+.env
+.env.local
+*.log
